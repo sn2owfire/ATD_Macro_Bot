@@ -13,7 +13,7 @@ from typing import Optional
 import discord
 from discord import app_commands
 
-BOT_VERSION = "v1.1"
+BOT_VERSION = "v1.2"
 DEFAULT_UPDATE_URL = "https://raw.githubusercontent.com/sn2owfire/ATD_Macro_Bot/refs/heads/main/AetherTD_DiscordBot/AetherTD_DiscordBot/bot.py"
 
 BASE_DIR = Path(__file__).resolve().parent
@@ -220,7 +220,9 @@ class AetherBot(discord.Client):
             guild = discord.Object(id=gid)
             self.tree.copy_global_to(guild=guild)
             await self.tree.sync(guild=guild)
-            print(f"[AetherTD Bot {BOT_VERSION}] 서버({gid}) 슬래시 명령어 동기화 완료")
+            self.tree.clear_commands(guild=None)
+            await self.tree.sync()
+            print(f"[AetherTD Bot {BOT_VERSION}] 서버({gid}) 슬래시 명령어 동기화 완료 (전역 중복 정리됨)")
         else:
             await self.tree.sync()
             print(f"[AetherTD Bot {BOT_VERSION}] 전역 슬래시 명령어 동기화 완료 (반영까지 수 분 소요될 수 있음)")
