@@ -1,9 +1,11 @@
 import asyncio
+import hashlib
 import json
 import os
 import subprocess
 import sys
 import time
+import urllib.request
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Optional
@@ -11,8 +13,12 @@ from typing import Optional
 import discord
 from discord import app_commands
 
+BOT_VERSION = "v1.1"
+DEFAULT_UPDATE_URL = "https://raw.githubusercontent.com/sn2owfire/ATD_Macro_Bot/refs/heads/main/AetherTD_DiscordBot/AetherTD_DiscordBot/bot.py"
+
 BASE_DIR = Path(__file__).resolve().parent
 CONFIG_PATH = BASE_DIR / "config.json"
+BOT_FILE = Path(__file__).resolve()
 DOTNET_EPOCH_TICKS = 621355968000000000
 
 
@@ -46,6 +52,7 @@ def load_config() -> dict:
         cfg.get("ipc_dir", r"C:\ProgramData\AetherTD_Studio\background")
     ).strip()
     cfg["guild_id"] = int(cfg.get("guild_id", 0) or 0)
+    cfg["update_url"] = str(cfg.get("update_url", DEFAULT_UPDATE_URL)).strip() or DEFAULT_UPDATE_URL
     return cfg
 
 
@@ -177,11 +184,28 @@ def get_autos_dir() -> Path:
     return Path(appdata) / "AetherTD_Studio" / "autos"
 
 
+def fetch_remote_bot_code(url: str) -> str:
+    req = urllib.request.Request(
+        url + ("&" if "?" in url else "?") + f"t={int(time.time())}",
+        headers={"User-Agent": "AetherTD-DiscordBot-Updater"},
+    )
+    with urllib.request.urlopen(req, timeout=15) as resp:
+        return resp.read().decode("utf-8-sig")
+
+
+def restart_self_detached() -> None:
+    creationflags = getattr(subprocess, "CREATE_NO_WINDOW", 0)
+    cmd = [sys.executable, str(BOT_FILE)]
+    subprocess.Popen(cmd, cwd=str(BASE_DIR), creationflags=creationflags)
+    os._exit(0)
+
+
 CFG = load_config()
 IPC_DIR = Path(CFG["ipc_dir"])
 BG_USER = CFG["bg_user"]
 MAIN_USER = CFG["main_user"]
 ALLOWED_ID = CFG["allowed_user_id"]
+UPDATE_URL = CFG["update_url"]
 
 
 class AetherBot(discord.Client):
@@ -196,10 +220,10 @@ class AetherBot(discord.Client):
             guild = discord.Object(id=gid)
             self.tree.copy_global_to(guild=guild)
             await self.tree.sync(guild=guild)
-            print(f"[AetherTD Bot] 서버({gid}) 슬래시 명령어 동기화 완료")
+            print(f"[AetherTD Bot {BOT_VERSION}] 서버({gid}) 슬래시 명령어 동기화 완료")
         else:
             await self.tree.sync()
-            print("[AetherTD Bot] 전역 슬래시 명령어 동기화 완료 (반영까지 수 분 소요될 수 있음)")
+            print(f"[AetherTD Bot {BOT_VERSION}] 전역 슬래시 명령어 동기화 완료 (반영까지 수 분 소요될 수 있음)")
 
 
 bot = AetherBot()
@@ -216,7 +240,67 @@ async def check_owner(interaction: discord.Interaction) -> bool:
 
 @bot.event
 async def on_ready() -> None:
-    print(f"[AetherTD Bot] 로그인 완료: {bot.user} | 대상 계정: {BG_USER}")
+    print(f"[AetherTD Bot {BOT_VERSION}] 로그인 완료: {bot.user} | 대상 계정: {BG_USER}")
+
+
+@bot.tree.command(name="버전", description="현재 봇 버전과 업데이트 주소를 확인합니다.")
+async def cmd_version(interaction: discord.Interaction) -> None:
+    if not await check_owner(interaction):
+        return
+    await interaction.response.send_message(
+        f"**AetherTD Discord 봇 `{BOT_VERSION}`**\n업데이트 주소: {UPDATE_URL}",
+        ephemeral=True,
+    )
+
+
+@bot.tree.command(name="업데이트", description="GitHub에서 최신 bot.py를 받아와 설정(config.json) 유지 후 재시작합니다.")
+async def cmd_update(interaction: discord.Interaction) -> None:
+    if not await check_owner(interaction):
+        return
+    await interaction.response.defer(thinking=True)
+    try:
+        new_code = await asyncio.to_thread(fetch_remote_bot_code, UPDATE_URL)
+    except Exception as e:
+        await interaction.followup.send(f"다운로드 실패: `{e}`")
+        return
+
+    if not new_code.strip() or "discord" not in new_code or "AetherBot" not in new_code:
+        await interaction.followup.send("받은 파일이 정상 `bot.py`가 아니라 업데이트를 취소했습니다.")
+        return
+
+    try:
+        compile(new_code, "bot.py", "exec")
+    except SyntaxError as e:
+        await interaction.followup.send(f"문법 오류가 있어 업데이트를 취소했습니다: `{e}`")
+        return
+
+    cur_code = read_text_shared(BOT_FILE)
+    cur_hash = hashlib.sha256(cur_code.replace("\r\n", "\n").encode("utf-8")).hexdigest()
+    new_hash = hashlib.sha256(new_code.replace("\r\n", "\n").encode("utf-8")).hexdigest()
+    if cur_hash == new_hash:
+        await interaction.followup.send(f"이미 최신 버전입니다 (`{BOT_VERSION}`).")
+        return
+
+    try:
+        bak = BOT_FILE.with_suffix(".py.bak")
+        atomic_write_text(bak, cur_code)
+        atomic_write_text(BOT_FILE, new_code)
+    except Exception as e:
+        await interaction.followup.send(f"파일 교체 실패: `{e}`")
+        return
+
+    await interaction.followup.send("업데이트 완료! (`config.json` 유지) 봇을 잠시 후 자동으로 재시작합니다.")
+    await asyncio.sleep(1.5)
+    restart_self_detached()
+
+
+@bot.tree.command(name="봇재시작", description="현재 디스코드 봇 프로세스를 재시작합니다.")
+async def cmd_restart_bot(interaction: discord.Interaction) -> None:
+    if not await check_owner(interaction):
+        return
+    await interaction.response.send_message("봇을 재시작합니다...")
+    await asyncio.sleep(1.5)
+    restart_self_detached()
 
 
 @bot.tree.command(name="상태", description="가상 데스크톱 및 메인 컴퓨터 상태를 확인합니다.")
@@ -227,6 +311,8 @@ async def cmd_status(interaction: discord.Interaction) -> None:
     bg = parse_status(IPC_DIR, BG_USER)
     mc = parse_status(IPC_DIR, MAIN_USER) if MAIN_USER else {"exists": False}
     sess, app_on, rbx_on = await asyncio.to_thread(probe_three_state, BG_USER)
+    if bg.get("online"):
+        app_on = "실행 중"
 
     color = 0x9D7CEF if bg.get("online") else 0xE74C3C
     embed = discord.Embed(
