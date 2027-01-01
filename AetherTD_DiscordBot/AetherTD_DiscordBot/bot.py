@@ -5,6 +5,8 @@ import io
 import json
 import os
 import re
+import shutil
+import socket
 import subprocess
 import sys
 import time
@@ -15,25 +17,28 @@ from typing import Optional
 import discord
 from discord import app_commands
 
-BOT_VERSION = "v1.5"
+BOT_VERSION = "v1.6"
 SUPPORT_URL = "https://discord.gg/hzxJ7DKscx"
 DEFAULT_UPDATE_URL = "https://raw.githubusercontent.com/sn2owfire/ATD_Macro_Bot/refs/heads/main/AetherTD_DiscordBot/AetherTD_DiscordBot/bot.py"
+SINGLE_INSTANCE_PORT = 47621
 
 # 버전별 업데이트 로그 (업데이트 완료 후 첫 부팅 시 자동 전송)
 CHANGELOG: dict[str, list[str]] = {
+    "v1.6": [
+        "중복 실행 자동 방지: 로컬 포트 락으로 `bot.py` 2중 실행 원천 차단",
+        "가상 데스크톱 제어 추가: `/가상데스크톱켜기`, `/가상데스크톱닫기`, `/가상세션확인`",
+        "자동 알림 푸시 추가: `/알림설정` (승패 변화, 오프라인 최초 1회, 온라인 복구, 버전/데이터 불일치)",
+        "정기 리포트 추가: `/정기보고` (지정 분마다 상태 + 스샷 자동 전송)",
+        "다중 계정 전환 추가: `/계정전환` (재시작 없이 제어 대상 변경, `get_bg_user()` 일괄 적용)",
+        "시스템 상태 추가: `/시스템상태` (앱/Roblox PID·RAM, 디스크 여유 공간)",
+        "위험 명령 확인 버튼 추가: `/앱종료`, `/로블록스종료` 실행 전 `확인 / 취소`",
+        "자동 업데이트 캐시 우회: GitHub API 우선 조회로 Raw CDN 캐시 지연 해소 + 마지막 확인 결과 기록",
+    ],
     "v1.5": [
         "UI 정리: 필요할 때만 `실행 시간`·`전적 (승 / 패 / 판수)` 표시 (불필요한 반복 제거)",
-        "자동 업데이트 추가: 일정 분마다 GitHub 확인 후 자동 적용 (`/자동업데이트`)",
-        "업데이트 로그 자동 전송: 업데이트 후 재시작 시 지정 채널로 변경 내역 전송 (`/알림채널지정`)",
+        "자동 업데이트 및 업데이트 로그 자동 전송 추가 (`/자동업데이트`, `/알림채널지정`)",
         "명령어 추가: `/도움말`, `/롤백`, `/설정확인`, `/계정목록`, `/로그검색`, `/전적`",
         "썸네일 캐시 개선: `app_icon.png` 해시 기반 파일명 사용으로 사진 변경 즉시 반영",
-        "명령어 중복 진단 강화: 동기화 후 전역/서버 명령어 개수를 콘솔에 출력",
-    ],
-    "v1.4": [
-        "웹후크(구) UI 색상(`#9D7CEF`, `#F47067`, `#E3B341`) 및 레이아웃 통일",
-        "`ack_<user>.txt` 실시간 대기, `CMD_LOCK` 큐 보호, `tasklist /V /FO CSV` 오탐 수정",
-        "`/스샷` 하트비트 유지 및 `/상태` 빠른 제어 버튼 추가",
-        "미연결 명령 5종 추가 (`/오토전송`, `/맵변경`, `/로블록스종료`, `/앱재실행`, `/앱종료`)",
     ],
 }
 
@@ -49,6 +54,36 @@ BOT_FILE = Path(__file__).resolve()
 DOTNET_EPOCH_TICKS = 621355968000000000
 
 CMD_LOCK = asyncio.Lock()
+_LOCK_SOCKET: Optional[socket.socket] = None
+
+
+def acquire_single_instance_lock(retries: int = 8, delay: float = 0.5) -> bool:
+    """로컬 TCP 포트 바인딩으로 중복 실행 방지 (재시작 시 포트 해제 대기 포함)."""
+    global _LOCK_SOCKET
+    for _ in range(retries):
+        s = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        try:
+            s.bind(("127.0.0.1", SINGLE_INSTANCE_PORT))
+            s.listen(1)
+            _LOCK_SOCKET = s
+            return True
+        except OSError:
+            try:
+                s.close()
+            except OSError:
+                pass
+            time.sleep(delay)
+    return False
+
+
+def release_single_instance_lock() -> None:
+    global _LOCK_SOCKET
+    if _LOCK_SOCKET is not None:
+        try:
+            _LOCK_SOCKET.close()
+        except OSError:
+            pass
+        _LOCK_SOCKET = None
 
 
 def dotnet_utc_ticks() -> int:
@@ -131,6 +166,11 @@ def load_state() -> dict:
         "auto_update_interval_min": 10,
         "pending_update": None,
         "bg_user_override": "",
+        "alerts_enabled": False,
+        "report_enabled": False,
+        "report_interval_min": 60,
+        "last_update_check": 0,
+        "last_update_result": "아직 확인 안 함",
     }
     raw = read_text_shared(STATE_PATH)
     if not raw.strip():
@@ -184,6 +224,21 @@ def find_icon_path(status_info: Optional[dict] = None) -> Optional[Path]:
             candidates.append(exe_dir / "data" / "app_icon.png")
         except Exception:
             pass
+    for p in candidates:
+        if p.exists():
+            return p
+    return None
+
+
+def find_rdp_path() -> Optional[Path]:
+    appdata = os.environ.get("APPDATA", "")
+    userprofile = os.environ.get("USERPROFILE", "")
+    candidates = [
+        Path(appdata) / "AetherTD_Studio" / "AetherTD_Background.rdp",
+        Path(userprofile) / "Desktop" / "AetherTD_Background.rdp",
+        Path(userprofile) / "OneDrive" / "Desktop" / "AetherTD_Background.rdp",
+        BASE_DIR / "AetherTD_Background.rdp",
+    ]
     for p in candidates:
         if p.exists():
             return p
@@ -398,6 +453,35 @@ def probe_three_state(user: str) -> tuple[str, str, str]:
     return sess, app_on, rbx_on
 
 
+def collect_system_processes() -> list[tuple[str, str, str, str]]:
+    """AetherTD_Studio.exe / RobloxPlayerBeta.exe / mstsc.exe PID·메모리·계정 목록."""
+    found: list[tuple[str, str, str, str]] = []
+    creationflags = getattr(subprocess, "CREATE_NO_WINDOW", 0)
+    try:
+        t = subprocess.run(
+            ["tasklist", "/V", "/FO", "CSV", "/NH"],
+            capture_output=True,
+            text=True,
+            timeout=5,
+            errors="replace",
+            creationflags=creationflags,
+        )
+        reader = csv.reader(io.StringIO(t.stdout or ""))
+        for row in reader:
+            if len(row) < 7:
+                continue
+            img = row[0].strip()
+            low = img.lower()
+            if any(k in low for k in ("aethertd_studio.exe", "robloxplayerbeta", "mstsc.exe")):
+                pid = row[1].strip()
+                mem = row[4].strip()
+                user = row[6].strip()
+                found.append((img, pid, mem, user))
+    except Exception:
+        pass
+    return found
+
+
 def get_autos_dir() -> Path:
     appdata = os.environ.get("APPDATA", "")
     return Path(appdata) / "AetherTD_Studio" / "autos"
@@ -422,16 +506,48 @@ def get_available_maps(status_info: Optional[dict] = None) -> list[str]:
     return sorted(maps)
 
 
+def _github_raw_to_api_url(url: str) -> Optional[str]:
+    """raw.githubusercontent.com/<owner>/<repo>/refs/heads/<branch>/<path> → GitHub API URL (CDN 캐시 우회)."""
+    m = re.match(
+        r"https?://raw\.githubusercontent\.com/([^/]+)/([^/]+)/(?:refs/heads/)?([^/]+)/(.+?)(?:\?.*)?$",
+        url.strip(),
+    )
+    if not m:
+        return None
+    owner, repo, branch, path = m.groups()
+    return f"https://api.github.com/repos/{owner}/{repo}/contents/{path}?ref={branch}"
+
+
 def fetch_remote_bot_code(url: str) -> str:
+    api_url = _github_raw_to_api_url(url)
+    if api_url:
+        try:
+            req = urllib.request.Request(
+                api_url,
+                headers={
+                    "User-Agent": "AetherTD-DiscordBot-Updater",
+                    "Accept": "application/vnd.github.raw+json",
+                    "Cache-Control": "no-cache",
+                },
+            )
+            with urllib.request.urlopen(req, timeout=15) as resp:
+                return resp.read().decode("utf-8-sig")
+        except Exception:
+            pass
     req = urllib.request.Request(
         url + ("&" if "?" in url else "?") + f"t={int(time.time())}",
-        headers={"User-Agent": "AetherTD-DiscordBot-Updater"},
+        headers={
+            "User-Agent": "AetherTD-DiscordBot-Updater",
+            "Cache-Control": "no-cache",
+            "Pragma": "no-cache",
+        },
     )
     with urllib.request.urlopen(req, timeout=15) as resp:
         return resp.read().decode("utf-8-sig")
 
 
 def restart_self_detached() -> None:
+    release_single_instance_lock()
     creationflags = getattr(subprocess, "CREATE_NO_WINDOW", 0)
     cmd = [sys.executable, str(BOT_FILE)]
     subprocess.Popen(cmd, cwd=str(BASE_DIR), creationflags=creationflags)
@@ -441,15 +557,17 @@ def restart_self_detached() -> None:
 CFG = load_config()
 STATE = load_state()
 IPC_DIR = Path(CFG["ipc_dir"])
-BG_USER = CFG["bg_user"]
 MAIN_USER = CFG["main_user"]
 ALLOWED_ID = CFG["allowed_user_id"]
 UPDATE_URL = CFG["update_url"]
 
 if STATE.get("notify_channel_id", 0) <= 0 and CFG["notify_channel_id"] > 0:
     STATE["notify_channel_id"] = CFG["notify_channel_id"]
-if "auto_update" not in STATE and CFG["auto_update"]:
-    STATE["auto_update"] = CFG["auto_update"]
+
+
+def get_bg_user() -> str:
+    ov = str(STATE.get("bg_user_override", "") or "").strip()
+    return ov if ov else CFG["bg_user"]
 
 
 def get_notify_channel_id() -> int:
@@ -465,29 +583,55 @@ def get_auto_update_interval_min() -> int:
     return max(2, min(1440, val))
 
 
+def is_alerts_enabled() -> bool:
+    return bool(STATE.get("alerts_enabled", False))
+
+
+def is_report_enabled() -> bool:
+    return bool(STATE.get("report_enabled", False))
+
+
+def get_report_interval_min() -> int:
+    val = int(STATE.get("report_interval_min", 60) or 60)
+    return max(5, min(1440, val))
+
+
 async def apply_remote_update_if_available(
     reason: str = "수동 업데이트",
     channel_id: int = 0,
 ) -> tuple[str, str]:
     """반환: (status, message). status in ('updated', 'latest', 'error')."""
+    STATE["last_update_check"] = int(time.time())
     try:
         new_code = await asyncio.to_thread(fetch_remote_bot_code, UPDATE_URL)
     except Exception as e:
-        return "error", f"다운로드 실패: `{e}`"
+        msg = f"다운로드 실패: `{e}`"
+        STATE["last_update_result"] = f"실패 ({e})"
+        save_state(STATE)
+        return "error", msg
 
     if not new_code.strip() or "discord" not in new_code or "AetherBot" not in new_code:
-        return "error", "받은 파일이 정상 `bot.py`가 아니라 업데이트를 취소했습니다."
+        msg = "받은 파일이 정상 `bot.py`가 아니라 업데이트를 취소했습니다."
+        STATE["last_update_result"] = "취소 (비정상 파일)"
+        save_state(STATE)
+        return "error", msg
 
     try:
         compile(new_code, "bot.py", "exec")
     except SyntaxError as e:
-        return "error", f"문법 오류가 있어 업데이트를 취소했습니다: `{e}`"
+        msg = f"문법 오류가 있어 업데이트를 취소했습니다: `{e}`"
+        STATE["last_update_result"] = f"취소 (문법 오류: {e})"
+        save_state(STATE)
+        return "error", msg
 
     cur_code = read_text_shared(BOT_FILE)
     cur_hash = hashlib.sha256(cur_code.replace("\r\n", "\n").encode("utf-8")).hexdigest()
     new_hash = hashlib.sha256(new_code.replace("\r\n", "\n").encode("utf-8")).hexdigest()
     if cur_hash == new_hash:
-        return "latest", f"이미 최신 버전입니다 (`{BOT_VERSION}`)."
+        msg = f"이미 최신 버전입니다 (`{BOT_VERSION}`)."
+        STATE["last_update_result"] = f"최신 버전 ({BOT_VERSION})"
+        save_state(STATE)
+        return "latest", msg
 
     new_ver = extract_version(new_code)
     new_notes = extract_changelog_for(new_code, new_ver)
@@ -496,9 +640,13 @@ async def apply_remote_update_if_available(
         atomic_write_text(bak, cur_code)
         atomic_write_text(BOT_FILE, new_code)
     except Exception as e:
-        return "error", f"파일 교체 실패: `{e}`"
+        msg = f"파일 교체 실패: `{e}`"
+        STATE["last_update_result"] = f"교체 실패 ({e})"
+        save_state(STATE)
+        return "error", msg
 
     target_ch = channel_id or get_notify_channel_id()
+    STATE["last_update_result"] = f"{BOT_VERSION} → {new_ver} 교체 완료"
     STATE["pending_update"] = {
         "prev_version": BOT_VERSION,
         "new_version": new_ver,
@@ -526,7 +674,6 @@ class AetherBot(discord.Client):
             guild = discord.Object(id=gid)
             self.tree.copy_global_to(guild=guild)
             synced = await self.tree.sync(guild=guild)
-            # 전역 명령어 비우기 (모바일 중복 표시 방지)
             self.tree.clear_commands(guild=None)
             await self.tree.sync()
             try:
@@ -555,6 +702,8 @@ async def send_channel_embed(
     color: int = ACCENT_COLOR,
     status_info: Optional[dict] = None,
     show_stats: bool = False,
+    extra_file: Optional[discord.File] = None,
+    image_filename: Optional[str] = None,
 ) -> bool:
     if channel_id <= 0:
         return False
@@ -571,9 +720,16 @@ async def send_channel_embed(
         status_info=status_info,
         show_stats=show_stats,
     )
-    kwargs: dict = {"embed": embed}
+    if image_filename:
+        embed.set_image(url=f"attachment://{image_filename}")
+    files = []
     if icon_file is not None:
-        kwargs["file"] = icon_file
+        files.append(icon_file)
+    if extra_file is not None:
+        files.append(extra_file)
+    kwargs: dict = {"embed": embed}
+    if files:
+        kwargs["files"] = files
     try:
         await ch.send(**kwargs)
         return True
@@ -638,6 +794,145 @@ async def auto_update_loop() -> None:
         await asyncio.sleep(get_auto_update_interval_min() * 60)
 
 
+async def monitor_alerts_loop() -> None:
+    """5초마다 status_<bg_user>.txt 감시 — 승패/오프라인(최초 1회)/복구/버전 불일치 알림."""
+    await bot.wait_until_ready()
+    last_user = ""
+    last_wins: Optional[int] = None
+    last_losses: Optional[int] = None
+    was_online: Optional[bool] = None
+    offline_alerted = False
+    mismatch_alerted = False
+
+    while not bot.is_closed():
+        await asyncio.sleep(5)
+        if not is_alerts_enabled():
+            continue
+        ch_id = get_notify_channel_id()
+        if ch_id <= 0:
+            continue
+
+        user = get_bg_user()
+        if user != last_user:
+            last_user = user
+            last_wins = None
+            last_losses = None
+            was_online = None
+            offline_alerted = False
+            mismatch_alerted = False
+
+        bg = parse_status(IPC_DIR, user)
+        online = bool(bg.get("online"))
+
+        if was_online is True and not online and not offline_alerted:
+            offline_alerted = True
+            await send_channel_embed(
+                ch_id,
+                f"오프라인 감지 ({user})",
+                f"`{user}` 응답이 15초 이상 끊겼습니다. (`/가상세션확인`으로 상태를 확인하세요.)",
+                color=ERROR_COLOR,
+                status_info=bg,
+                show_stats=False,
+            )
+        elif was_online is False and online:
+            offline_alerted = False
+            await send_channel_embed(
+                ch_id,
+                f"온라인 복구 ({user})",
+                f"`{user}` 응답이 다시 연결되었습니다 (`{bg.get('version', '-')}`).",
+                color=ACCENT_COLOR,
+                status_info=bg,
+                show_stats=False,
+            )
+        was_online = online
+
+        if online and bg.get("exists"):
+            w = int(bg["wins"]) if str(bg.get("wins", "")).isdigit() else 0
+            l = int(bg["losses"]) if str(bg.get("losses", "")).isdigit() else 0
+            if last_wins is not None and w > last_wins:
+                await send_channel_embed(
+                    ch_id,
+                    f"승리 알림 ({user})",
+                    f"**맵:** {bg.get('map', '-')}  •  **웨이브:** W{bg.get('wave', '0')}",
+                    color=ACCENT_COLOR,
+                    status_info=bg,
+                    show_stats=True,
+                )
+            elif last_losses is not None and l > last_losses:
+                await send_channel_embed(
+                    ch_id,
+                    f"패배 알림 ({user})",
+                    f"**맵:** {bg.get('map', '-')}  •  **웨이브:** W{bg.get('wave', '0')}",
+                    color=WARN_COLOR,
+                    status_info=bg,
+                    show_stats=True,
+                )
+            last_wins = w
+            last_losses = l
+
+            if MAIN_USER:
+                mc = parse_status(IPC_DIR, MAIN_USER)
+                mismatch = mc.get("exists") and (
+                    bg.get("version") != mc.get("version")
+                    or (bg.get("hash") and mc.get("hash") and bg["hash"] != mc["hash"])
+                )
+                if mismatch and not mismatch_alerted:
+                    mismatch_alerted = True
+                    reason = (
+                        f"버전 불일치 (`{bg.get('version')}` ≠ `{mc.get('version')}`)"
+                        if bg.get("version") != mc.get("version")
+                        else "데이터 해시 불일치"
+                    )
+                    await send_channel_embed(
+                        ch_id,
+                        "메인/가상 동기화 경고",
+                        f"`{user}`와 `{MAIN_USER}` 사이에 {reason}가 감지되었습니다.",
+                        color=WARN_COLOR,
+                        show_stats=False,
+                    )
+                elif not mismatch:
+                    mismatch_alerted = False
+
+
+async def periodic_report_loop() -> None:
+    """지정 분마다 상태 + 스샷(있으면) 정기 리포트 전송."""
+    await bot.wait_until_ready()
+    while not bot.is_closed():
+        interval_sec = get_report_interval_min() * 60
+        await asyncio.sleep(interval_sec)
+        if not is_report_enabled():
+            continue
+        ch_id = get_notify_channel_id()
+        if ch_id <= 0:
+            continue
+        user = get_bg_user()
+        bg = parse_status(IPC_DIR, user)
+        if not bg.get("exists"):
+            continue
+        state_txt = "일시정지" if bg["paused"] else ("실행 중" if bg["running"] else "대기 중")
+        age_txt = "온라인" if bg["online"] else f"오프라인 ({int(bg['age'])}초 전)"
+        body = (
+            f"**계정:** `{user}`  •  **연결:** {age_txt}  •  **상태:** {state_txt}\n"
+            f"**맵 / 웨이브:** {bg.get('map', '-')} / W{bg.get('wave', '0')}  •  **메모리:** {bg.get('ram_mb', '-')} MB"
+        )
+        thumb_file = IPC_DIR / f"thumb_{user}.jpg"
+        extra = None
+        img_name = None
+        if thumb_file.exists():
+            img_name = f"report_{user}_{int(time.time())}.jpg"
+            extra = discord.File(str(thumb_file), filename=img_name)
+        await send_channel_embed(
+            ch_id,
+            f"정기 리포트 ({get_report_interval_min()}분 주기)",
+            body,
+            color=ACCENT_COLOR if bg["online"] else ERROR_COLOR,
+            status_info=bg,
+            show_stats=True,
+            extra_file=extra,
+            image_filename=img_name,
+        )
+
+
 async def send_embed(
     interaction: discord.Interaction,
     title: str,
@@ -652,7 +947,7 @@ async def send_embed(
     view: Optional[discord.ui.View] = None,
 ) -> None:
     if show_stats and status_info is None:
-        status_info = parse_status(IPC_DIR, BG_USER)
+        status_info = parse_status(IPC_DIR, get_bg_user())
     embed, icon_file = make_aether_embed(
         title=title,
         body=body,
@@ -695,9 +990,10 @@ async def check_owner(interaction: discord.Interaction) -> bool:
 
 
 async def capture_screenshot_embed(interaction: discord.Interaction) -> None:
-    bg = parse_status(IPC_DIR, BG_USER)
+    user = get_bg_user()
+    bg = parse_status(IPC_DIR, user)
     want_file = IPC_DIR / "want_thumb.txt"
-    thumb_file = IPC_DIR / f"thumb_{BG_USER}.jpg"
+    thumb_file = IPC_DIR / f"thumb_{user}.jpg"
     before_mtime = thumb_file.stat().st_mtime if thumb_file.exists() else 0.0
     try:
         atomic_write_text(want_file, str(dotnet_utc_ticks()))
@@ -722,10 +1018,10 @@ async def capture_screenshot_embed(interaction: discord.Interaction) -> None:
     if thumb_file.exists():
         age_sec = int(max(0, time.time() - thumb_file.stat().st_mtime))
         note = "방금 캡처된 화면입니다." if updated else f"새 캡처 응답이 늦어 기존 화면({age_sec}초 전)을 보냅니다."
-        fname = f"{BG_USER}_{int(time.time())}.jpg"
+        fname = f"{user}_{int(time.time())}.jpg"
         await send_embed(
             interaction,
-            f"가상 데스크톱 화면 ({BG_USER})",
+            f"가상 데스크톱 화면 ({user})",
             note,
             color=ACCENT_COLOR if updated else WARN_COLOR,
             status_info=bg,
@@ -755,12 +1051,15 @@ async def run_simple_remote_cmd(
     arg: str = "",
     wait_ack: bool = True,
     show_stats: bool = False,
+    already_deferred: bool = False,
 ) -> None:
-    await interaction.response.defer(thinking=True)
-    bg = parse_status(IPC_DIR, BG_USER)
+    if not already_deferred:
+        await interaction.response.defer(thinking=True)
+    user = get_bg_user()
+    bg = parse_status(IPC_DIR, user)
     _, ack = await send_cmd_and_wait_ack(
         IPC_DIR,
-        BG_USER,
+        user,
         cmd,
         arg=arg,
         wait_ack=wait_ack and bg.get("online", False),
@@ -775,7 +1074,7 @@ async def run_simple_remote_cmd(
         final_color = ERROR_COLOR
     elif wait_ack and ack is None and bg.get("online", False):
         final_color = WARN_COLOR
-    bg_after = parse_status(IPC_DIR, BG_USER) if show_stats else bg
+    bg_after = parse_status(IPC_DIR, user) if show_stats else bg
     await send_embed(
         interaction,
         title,
@@ -785,6 +1084,43 @@ async def run_simple_remote_cmd(
         show_stats=show_stats,
         followup=True,
     )
+
+
+class ConfirmActionView(discord.ui.View):
+    def __init__(self, cmd: str, title: str, sent_desc: str, color: int, wait_ack: bool) -> None:
+        super().__init__(timeout=60)
+        self.cmd = cmd
+        self.title = title
+        self.sent_desc = sent_desc
+        self.color = color
+        self.wait_ack = wait_ack
+
+    @discord.ui.button(label="확인 실행", style=discord.ButtonStyle.danger, emoji="⚠️")
+    async def btn_confirm(self, interaction: discord.Interaction, button: discord.ui.Button) -> None:
+        if not await check_owner(interaction):
+            return
+        await interaction.response.defer(thinking=True)
+        try:
+            await interaction.message.edit(view=None)
+        except Exception:
+            pass
+        await run_simple_remote_cmd(
+            interaction,
+            self.cmd,
+            self.title,
+            self.sent_desc,
+            color=self.color,
+            wait_ack=self.wait_ack,
+            show_stats=False,
+            already_deferred=True,
+        )
+
+    @discord.ui.button(label="취소", style=discord.ButtonStyle.secondary)
+    async def btn_cancel(self, interaction: discord.Interaction, button: discord.ui.Button) -> None:
+        if not await check_owner(interaction):
+            return
+        embed, icon_file = make_aether_embed("명령 취소됨", f"`{self.cmd}` 실행이 취소되었습니다.", color=WARN_COLOR, show_stats=False)
+        await interaction.response.edit_message(embed=embed, view=None, attachments=[icon_file] if icon_file else [])
 
 
 class StatusControlView(discord.ui.View):
@@ -802,19 +1138,21 @@ class StatusControlView(discord.ui.View):
     async def btn_dock(self, interaction: discord.Interaction, button: discord.ui.Button) -> None:
         if not await check_owner(interaction):
             return
+        user = get_bg_user()
         await run_simple_remote_cmd(
-            interaction, "AUTO_DOCK", "Roblox 자동 도크", f"`{BG_USER}`에 자동 도킹 명령(`AUTO_DOCK`)을 보냈습니다."
+            interaction, "AUTO_DOCK", "Roblox 자동 도크", f"`{user}`에 자동 도킹 명령(`AUTO_DOCK`)을 보냈습니다."
         )
 
     @discord.ui.button(label="일시정지", style=discord.ButtonStyle.primary, emoji="⏯️")
     async def btn_pause(self, interaction: discord.Interaction, button: discord.ui.Button) -> None:
         if not await check_owner(interaction):
             return
+        user = get_bg_user()
         await run_simple_remote_cmd(
             interaction,
             "PAUSE",
             "AetherTD 일시정지/재개",
-            f"`{BG_USER}`에 일시정지/재개 명령(`PAUSE`)을 보냈습니다.",
+            f"`{user}`에 일시정지/재개 명령(`PAUSE`)을 보냈습니다.",
             show_stats=True,
         )
 
@@ -822,11 +1160,12 @@ class StatusControlView(discord.ui.View):
     async def btn_stop(self, interaction: discord.Interaction, button: discord.ui.Button) -> None:
         if not await check_owner(interaction):
             return
+        user = get_bg_user()
         await run_simple_remote_cmd(
             interaction,
             "STOP",
             "AetherTD 매크로 중지",
-            f"`{BG_USER}`에 중지 명령(`STOP`)을 보냈습니다.",
+            f"`{user}`에 중지 명령(`STOP`)을 보냈습니다.",
             show_stats=True,
         )
 
@@ -834,11 +1173,12 @@ class StatusControlView(discord.ui.View):
     async def btn_panic(self, interaction: discord.Interaction, button: discord.ui.Button) -> None:
         if not await check_owner(interaction):
             return
+        user = get_bg_user()
         await run_simple_remote_cmd(
             interaction,
             "PANIC",
             "AetherTD 긴급 정지 (F9)",
-            f"`{BG_USER}`에 비상 정지 명령(`PANIC`)을 보냈습니다.",
+            f"`{user}`에 비상 정지 명령(`PANIC`)을 보냈습니다.",
             color=ERROR_COLOR,
             show_stats=True,
         )
@@ -860,19 +1200,36 @@ async def map_name_autocomplete(
     interaction: discord.Interaction,
     current: str,
 ) -> list[app_commands.Choice[str]]:
-    bg = parse_status(IPC_DIR, BG_USER)
+    bg = parse_status(IPC_DIR, get_bg_user())
     cur = current.lower()
     names = [m for m in get_available_maps(bg) if cur in m.lower()]
     return [app_commands.Choice(name=n[:100], value=n[:100]) for n in names[:25]]
 
 
+async def account_name_autocomplete(
+    interaction: discord.Interaction,
+    current: str,
+) -> list[app_commands.Choice[str]]:
+    if not IPC_DIR.exists():
+        return []
+    cur = current.lower()
+    names = sorted(
+        p.stem.replace("status_", "", 1)
+        for p in IPC_DIR.glob("status_*.txt")
+        if cur in p.stem.lower()
+    )
+    return [app_commands.Choice(name=n[:100], value=n[:100]) for n in names[:25]]
+
+
 @bot.event
 async def on_ready() -> None:
-    print(f"[AetherTD Bot {BOT_VERSION}] 로그인 완료: {bot.user} | 대상 계정: {BG_USER}")
+    print(f"[AetherTD Bot {BOT_VERSION}] 로그인 완료: {bot.user} | 대상 계정: {get_bg_user()}")
     if not bot._bg_tasks_started:
         bot._bg_tasks_started = True
         asyncio.create_task(post_pending_update_log())
         asyncio.create_task(auto_update_loop())
+        asyncio.create_task(monitor_alerts_loop())
+        asyncio.create_task(periodic_report_loop())
 
 
 @bot.tree.command(name="도움말", description="사용 가능한 모든 슬래시 명령어를 기능별로 안내합니다.")
@@ -882,42 +1239,42 @@ async def cmd_help(interaction: discord.Interaction) -> None:
     body = "\n\n".join(
         [
             "**상태 · 모니터**\n"
-            "`/상태` 실시간 상태 + 빠른 제어 버튼\n"
-            "`/스샷` 가상 데스크톱 화면 캡처\n"
-            "`/전적` 승률·전적·실행 시간 요약\n"
-            "`/계정목록` IPC 폴더 내 모든 계정 상태\n"
-            "`/로그 [줄수]` 최근 로그 보기  •  `/로그검색 [키워드]` 로그 필터",
-            "**매크로 제어**\n"
-            "`/시작 [오토명]` 시작(선택 시 오토 전송 후 실행)\n"
-            "`/중지` 중지  •  `/일시정지` 일시정지/재개  •  `/긴급정지` 비상 정지(F9)\n"
-            "`/도크` Roblox 자동 도킹",
-            "**오토 · 맵 · 앱**\n"
-            "`/오토목록` 저장된 `.atd` 목록  •  `/오토전송 [오토명]` 파일만 전송\n"
-            "`/맵변경 [맵]` 맵 전환\n"
-            "`/로블록스재실행` · `/로블록스종료` · `/가상앱켜기` · `/앱재실행` · `/앱종료`",
-            "**봇 관리 · 업데이트**\n"
-            "`/버전` 봇/ATDS 버전  •  `/설정확인` 현재 설정 점검\n"
-            "`/업데이트` GitHub 즉시 업데이트  •  `/롤백` 이전 버전 복구\n"
-            "`/자동업데이트 [켜기] [분]` 자동 확인 주기 설정  •  `/알림채널지정` 현재 채널을 로그 채널로 지정\n"
-            "`/봇재시작` 봇 프로세스 재시작",
+            "`/상태` 실시간 상태 + 버튼  •  `/스샷` 화면 캡처  •  `/전적` 승률·전적\n"
+            "`/계정목록` 전체 계정 상태  •  `/계정전환 [계정명]` 제어 대상 변경\n"
+            "`/시스템상태` 프로세스 RAM·디스크  •  `/로그 [줄수]` · `/로그검색 [키워드]`",
+            "**가상 데스크톱 · 앱**\n"
+            "`/가상데스크톱켜기` RDP 접속  •  `/가상데스크톱닫기` RDP 창 닫기\n"
+            "`/가상세션확인` 세션·앱·Roblox 상태\n"
+            "`/가상앱켜기` · `/앱재실행` · `/앱종료`(확인)  •  `/로블록스재실행` · `/로블록스종료`(확인)",
+            "**매크로 제어 · 오토**\n"
+            "`/시작 [오토명]` · `/중지` · `/일시정지` · `/긴급정지` · `/도크`\n"
+            "`/오토목록` · `/오토전송 [오토명]` · `/맵변경 [맵]`",
+            "**알림 · 봇 관리**\n"
+            "`/알림채널지정` 로그/알림 채널 지정  •  `/알림설정 [켜기]` 승패·오프라인 자동 알림\n"
+            "`/정기보고 [켜기] [분]` 정기 상태+스샷 보고\n"
+            "`/버전` · `/설정확인` · `/업데이트` · `/자동업데이트` · `/롤백` · `/봇재시작`",
         ]
     )
     await send_embed(interaction, f"AetherTD 봇 도움말 ({BOT_VERSION})", body, show_stats=False, ephemeral=True)
 
 
-@bot.tree.command(name="버전", description="현재 봇 버전과 연동된 ATDS 버전을 확인합니다.")
+@bot.tree.command(name="버전", description="현재 봇 버전과 연동된 ATDS 버전, 마지막 업데이트 확인 결과를 봅니다.")
 async def cmd_version(interaction: discord.Interaction) -> None:
     if not await check_owner(interaction):
         return
-    bg = parse_status(IPC_DIR, BG_USER)
+    bg = parse_status(IPC_DIR, get_bg_user())
     app_ver = bg.get("version", "오프라인") if bg.get("exists") else "미감지"
     auto_txt = f"켜짐 ({get_auto_update_interval_min()}분 주기)" if is_auto_update_enabled() else "꺼짐"
+    last_chk = int(STATE.get("last_update_check", 0) or 0)
+    last_chk_txt = f"<t:{last_chk}:R>" if last_chk > 0 else "없음"
+    last_res = STATE.get("last_update_result", "아직 확인 안 함")
     await send_embed(
         interaction,
         "AetherTD 봇 버전 정보",
         f"**봇 버전:** `{BOT_VERSION}`\n"
         f"**대상 ATDS 버전:** `{app_ver}`\n"
         f"**자동 업데이트:** {auto_txt}\n"
+        f"**마지막 확인:** {last_chk_txt} — {last_res}\n"
         f"**업데이트 주소:** {UPDATE_URL}",
         show_stats=False,
         ephemeral=True,
@@ -934,7 +1291,7 @@ async def cmd_check_config(interaction: discord.Interaction) -> None:
     bak_exists = "있음" if BOT_FILE.with_suffix(".py.bak").exists() else "없음"
     icon_p = find_icon_path()
     body = (
-        f"**대상 계정 (`bg_user`):** `{BG_USER}`\n"
+        f"**대상 계정 (`bg_user`):** `{get_bg_user()}`\n"
         f"**메인 계정 (`main_user`):** `{MAIN_USER or '-'}`\n"
         f"**IPC 경로:** `{IPC_DIR}`\n"
         f"**서버 ID (`guild_id`):** `{gid}` {'(즉시 동기화 · 중복 정리 활성)' if gid > 0 else '(⚠️ 0이면 중복·지연 발생)'}\n"
@@ -946,7 +1303,7 @@ async def cmd_check_config(interaction: discord.Interaction) -> None:
     await send_embed(interaction, "봇 설정 점검", body, show_stats=False, ephemeral=True)
 
 
-@bot.tree.command(name="알림채널지정", description="현재 채널을 업데이트 로그 자동 전송 채널로 지정합니다.")
+@bot.tree.command(name="알림채널지정", description="현재 채널을 업데이트 로그·자동 알림·정기 보고 채널로 지정합니다.")
 async def cmd_set_notify_channel(interaction: discord.Interaction) -> None:
     if not await check_owner(interaction):
         return
@@ -956,7 +1313,51 @@ async def cmd_set_notify_channel(interaction: discord.Interaction) -> None:
     await send_embed(
         interaction,
         "알림 채널 지정 완료",
-        f"앞으로 업데이트 로그를 이 채널(<#{ch_id}>)로 자동 전송합니다.",
+        f"앞으로 업데이트 로그, 자동 알림, 정기 리포트를 <#{ch_id}> 채널로 전송합니다.",
+        show_stats=False,
+    )
+
+
+@bot.tree.command(name="알림설정", description="승리/패배·오프라인 전환(최초 1회)·버전 불일치 자동 알림을 켜거나 끕니다.")
+@app_commands.describe(켜기="자동 알림 활성화 여부")
+async def cmd_alerts(interaction: discord.Interaction, 켜기: bool) -> None:
+    if not await check_owner(interaction):
+        return
+    STATE["alerts_enabled"] = 켜기
+    if get_notify_channel_id() <= 0 and interaction.channel_id:
+        STATE["notify_channel_id"] = interaction.channel_id
+    save_state(STATE)
+    ch_id = get_notify_channel_id()
+    await send_embed(
+        interaction,
+        "자동 알림 설정 변경",
+        f"**상태:** {'**켜짐**' if 켜기 else '**꺼짐**'}\n"
+        f"**알림 채널:** {f'<#{ch_id}>' if ch_id > 0 else '미지정'}\n"
+        "감시 항목: 승리/패배, 오프라인 전환(최초 1회), 온라인 복구, 버전/데이터 불일치",
+        show_stats=False,
+    )
+
+
+@bot.tree.command(name="정기보고", description="지정 분마다 상태와 스샷을 자동으로 전송합니다.")
+@app_commands.describe(
+    켜기="정기 리포트 활성화 여부",
+    분="전송 주기 (5~1440분, 기본 현재 값)",
+)
+async def cmd_report(interaction: discord.Interaction, 켜기: bool, 분: Optional[int] = None) -> None:
+    if not await check_owner(interaction):
+        return
+    STATE["report_enabled"] = 켜기
+    if 분 is not None:
+        STATE["report_interval_min"] = max(5, min(1440, 분))
+    if get_notify_channel_id() <= 0 and interaction.channel_id:
+        STATE["notify_channel_id"] = interaction.channel_id
+    save_state(STATE)
+    ch_id = get_notify_channel_id()
+    await send_embed(
+        interaction,
+        "정기 리포트 설정 변경",
+        f"**상태:** {'**켜짐**' if 켜기 else '**꺼짐**'} ({get_report_interval_min()}분 주기)\n"
+        f"**전송 채널:** {f'<#{ch_id}>' if ch_id > 0 else '미지정'}",
         show_stats=False,
     )
 
@@ -1071,19 +1472,131 @@ async def cmd_restart_bot(interaction: discord.Interaction) -> None:
     restart_self_detached()
 
 
+@bot.tree.command(name="가상데스크톱켜기", description="저장된 .rdp 파일로 가상 데스크톱(RDP) 접속 창을 엽니다.")
+async def cmd_open_rdp(interaction: discord.Interaction) -> None:
+    if not await check_owner(interaction):
+        return
+    rdp_path = find_rdp_path()
+    if rdp_path is None:
+        await send_embed(
+            interaction,
+            "RDP 파일 없음",
+            "`AetherTD_Background.rdp` 파일을 찾을 수 없습니다.\n먼저 `AetherTD Studio`에서 **'.rdp 저장'**을 한 번 실행해 주세요.",
+            color=WARN_COLOR,
+            show_stats=False,
+        )
+        return
+    try:
+        subprocess.Popen(["mstsc.exe", str(rdp_path)])
+        await send_embed(
+            interaction,
+            "가상 데스크톱 실행",
+            f"`{rdp_path.name}` 파일로 RDP 접속 창(`mstsc.exe`)을 열었습니다.\n자격 증명이 저장되어 있으면 자동으로 로그인됩니다.",
+            show_stats=False,
+        )
+    except Exception as e:
+        await send_embed(interaction, "가상 데스크톱 실행 실패", f"`{e}`", color=ERROR_COLOR, show_stats=False)
+
+
+@bot.tree.command(name="가상데스크톱닫기", description="메인 PC의 RDP 창(mstsc.exe)만 닫습니다. (세션은 Disc로 유지)")
+async def cmd_close_rdp(interaction: discord.Interaction) -> None:
+    if not await check_owner(interaction):
+        return
+    creationflags = getattr(subprocess, "CREATE_NO_WINDOW", 0)
+    try:
+        res = await asyncio.to_thread(
+            subprocess.run,
+            ["taskkill", "/IM", "mstsc.exe", "/F"],
+            capture_output=True,
+            text=True,
+            timeout=5,
+            errors="replace",
+            creationflags=creationflags,
+        )
+        if res.returncode == 0:
+            await send_embed(
+                interaction,
+                "가상 데스크톱 창 닫음",
+                "`mstsc.exe` 창을 종료했습니다. 가상 세션은 `Disc` 상태로 유지됩니다.",
+                show_stats=False,
+            )
+        else:
+            await send_embed(
+                interaction,
+                "열린 RDP 창 없음",
+                "현재 실행 중인 `mstsc.exe` 프로세스가 없습니다.",
+                color=WARN_COLOR,
+                show_stats=False,
+            )
+    except Exception as e:
+        await send_embed(interaction, "RDP 닫기 실패", f"`{e}`", color=ERROR_COLOR, show_stats=False)
+
+
+@bot.tree.command(name="가상세션확인", description="가상 계정의 Windows 세션(Active/Disc/로그오프) 및 앱·Roblox 실행 여부를 확인합니다.")
+async def cmd_check_session(interaction: discord.Interaction) -> None:
+    if not await check_owner(interaction):
+        return
+    await interaction.response.defer(thinking=True)
+    user = get_bg_user()
+    bg = parse_status(IPC_DIR, user)
+    sess, app_on, rbx_on = await asyncio.to_thread(probe_three_state, user)
+    if bg.get("online"):
+        app_on = "실행 중"
+    body = (
+        f"**대상 계정:** `{user}`\n"
+        f"**세션:** **{sess}**\n"
+        f"**앱 (`AetherTD_Studio`):** **{app_on}**\n"
+        f"**Roblox:** **{rbx_on}**"
+    )
+    await send_embed(
+        interaction,
+        "가상 세션 상태 확인",
+        body,
+        color=ACCENT_COLOR if "Active" in sess or "Disc" in sess else WARN_COLOR,
+        show_stats=False,
+        followup=True,
+    )
+
+
+@bot.tree.command(name="시스템상태", description="AetherTD/Roblox 프로세스 메모리와 PC 디스크 여유 공간을 확인합니다.")
+async def cmd_sys_status(interaction: discord.Interaction) -> None:
+    if not await check_owner(interaction):
+        return
+    await interaction.response.defer(thinking=True)
+    procs = await asyncio.to_thread(collect_system_processes)
+    disk_path = "C:\\" if os.name == "nt" else "/"
+    try:
+        du = shutil.disk_usage(disk_path)
+        free_gb = du.free / (1024 ** 3)
+        total_gb = du.total / (1024 ** 3)
+        disk_txt = f"{free_gb:.1f} GB 남음 / {total_gb:.1f} GB"
+    except Exception:
+        disk_txt = "확인 불가"
+
+    lines = [f"**디스크 (`{disk_path}`):** {disk_txt}"]
+    if procs:
+        lines.append("\n**실행 중인 관련 프로세스**")
+        for img, pid, mem, user in procs[:15]:
+            lines.append(f"• `{img}` (PID `{pid}`) — {mem} / `{user}`")
+    else:
+        lines.append("\n실행 중인 `AetherTD_Studio` / `Roblox` / `mstsc` 프로세스가 없습니다.")
+    await send_embed(interaction, "시스템 상태", "\n".join(lines), show_stats=False, followup=True)
+
+
 @bot.tree.command(name="상태", description="가상 데스크톱 및 메인 컴퓨터 상태를 확인하고 빠른 제어 버튼을 표시합니다.")
 async def cmd_status(interaction: discord.Interaction) -> None:
     if not await check_owner(interaction):
         return
     await interaction.response.defer(thinking=True)
-    bg = parse_status(IPC_DIR, BG_USER)
+    user = get_bg_user()
+    bg = parse_status(IPC_DIR, user)
     mc = parse_status(IPC_DIR, MAIN_USER) if MAIN_USER else {"exists": False}
-    sess, app_on, rbx_on = await asyncio.to_thread(probe_three_state, BG_USER)
+    sess, app_on, rbx_on = await asyncio.to_thread(probe_three_state, user)
     if bg.get("online"):
         app_on = "실행 중"
 
     parts = [
-        f"**대상 계정:** `{BG_USER}`  •  세션: **{sess}** / 앱: **{app_on}** / Roblox: **{rbx_on}**"
+        f"**대상 계정:** `{user}`  •  세션: **{sess}** / 앱: **{app_on}** / Roblox: **{rbx_on}**"
     ]
     if bg.get("exists"):
         state_txt = "일시정지" if bg["paused"] else ("실행 중" if bg["running"] else "대기 중")
@@ -1125,7 +1638,8 @@ async def cmd_status(interaction: discord.Interaction) -> None:
 async def cmd_stats(interaction: discord.Interaction) -> None:
     if not await check_owner(interaction):
         return
-    bg = parse_status(IPC_DIR, BG_USER)
+    user = get_bg_user()
+    bg = parse_status(IPC_DIR, user)
     if not bg.get("exists"):
         await send_embed(
             interaction, "전적 없음", "아직 상태 파일이 없습니다.", color=WARN_COLOR, show_stats=False, ephemeral=True
@@ -1136,7 +1650,7 @@ async def cmd_stats(interaction: discord.Interaction) -> None:
     total = w + l
     wr = (w / total * 100.0) if total > 0 else 0.0
     body = (
-        f"**계정:** `{BG_USER}`  •  **맵:** {bg.get('map', '-')}\n"
+        f"**계정:** `{user}`  •  **맵:** {bg.get('map', '-')}\n"
         f"**현재 웨이브:** W{bg.get('wave', '0')}  •  **배치:** {bg.get('placements', '0')}\n"
         f"**승률:** `{wr:.1f}%`"
     )
@@ -1154,6 +1668,7 @@ async def cmd_accounts(interaction: discord.Interaction) -> None:
     if not files:
         await send_embed(interaction, "계정 목록", "감지된 계정 상태 파일이 없습니다.", color=WARN_COLOR, show_stats=False, ephemeral=True)
         return
+    cur_target = get_bg_user()
     rows = []
     for f in files:
         u = f.stem.replace("status_", "", 1)
@@ -1161,11 +1676,35 @@ async def cmd_accounts(interaction: discord.Interaction) -> None:
         if not st.get("exists"):
             continue
         mark = "🟢" if st["online"] else "⚫"
+        sel = " *(현재 제어 중)*" if u.lower() == cur_target.lower() else ""
         run_txt = "일시정지" if st["paused"] else ("실행 중" if st["running"] else "대기 중")
         rows.append(
-            f"{mark} **`{u}`** — {run_txt} · W{st['wave']} · 승 {st['wins']} / 패 {st['losses']} (`{st['version']}`)"
+            f"{mark} **`{u}`**{sel} — {run_txt} · W{st['wave']} · 승 {st['wins']} / 패 {st['losses']} (`{st['version']}`)"
         )
     await send_embed(interaction, f"감지된 계정 ({len(rows)}개)", "\n".join(rows), show_stats=False)
+
+
+@bot.tree.command(name="계정전환", description="재시작 없이 봇이 제어할 대상 계정을 즉시 전환합니다.")
+@app_commands.describe(계정명="전환할 Windows 계정 이름 (예: AetherBG)")
+@app_commands.autocomplete(계정명=account_name_autocomplete)
+async def cmd_switch_account(interaction: discord.Interaction, 계정명: str) -> None:
+    if not await check_owner(interaction):
+        return
+    target = 계정명.strip()
+    if not target:
+        await send_embed(interaction, "계정 전환 실패", "계정 이름을 입력해 주세요.", color=WARN_COLOR, show_stats=False, ephemeral=True)
+        return
+    prev = get_bg_user()
+    STATE["bg_user_override"] = target
+    save_state(STATE)
+    st = parse_status(IPC_DIR, target)
+    st_txt = "온라인" if st.get("online") else ("오프라인" if st.get("exists") else "상태 파일 없음")
+    await send_embed(
+        interaction,
+        "제어 대상 계정 전환",
+        f"`{prev}` → **`{target}`** (상태: {st_txt})",
+        show_stats=False,
+    )
 
 
 @bot.tree.command(name="스샷", description="가상 데스크톱 화면을 캡처해 전송합니다.")
@@ -1200,6 +1739,7 @@ async def cmd_auto_list(interaction: discord.Interaction) -> None:
 async def cmd_start(interaction: discord.Interaction, 오토명: Optional[str] = None) -> None:
     if not await check_owner(interaction):
         return
+    user = get_bg_user()
     if 오토명:
         name = 오토명.strip()
         src = get_autos_dir() / f"{name}.atd"
@@ -1214,12 +1754,12 @@ async def cmd_start(interaction: discord.Interaction, 오토명: Optional[str] =
             )
             return
         content = read_text_shared(src)
-        atomic_write_text(IPC_DIR / f"auto_push_{BG_USER}.atd", content)
+        atomic_write_text(IPC_DIR / f"auto_push_{user}.atd", content)
         await run_simple_remote_cmd(
             interaction,
             "START_AUTO",
             "AetherTD 매크로 원격 시작",
-            f"오토 **`{name}`** 전송 후 `{BG_USER}`에서 실행 명령(`START_AUTO`)을 보냈습니다.",
+            f"오토 **`{name}`** 전송 후 `{user}`에서 실행 명령(`START_AUTO`)을 보냈습니다.",
             arg=name,
             show_stats=True,
         )
@@ -1228,7 +1768,7 @@ async def cmd_start(interaction: discord.Interaction, 오토명: Optional[str] =
             interaction,
             "START",
             "AetherTD 매크로 원격 시작",
-            f"`{BG_USER}`에 시작 명령(`START`)을 보냈습니다.",
+            f"`{user}`에 시작 명령(`START`)을 보냈습니다.",
             show_stats=True,
         )
 
@@ -1239,6 +1779,7 @@ async def cmd_start(interaction: discord.Interaction, 오토명: Optional[str] =
 async def cmd_push_auto(interaction: discord.Interaction, 오토명: str) -> None:
     if not await check_owner(interaction):
         return
+    user = get_bg_user()
     name = 오토명.strip()
     src = get_autos_dir() / f"{name}.atd"
     if not src.exists():
@@ -1252,12 +1793,12 @@ async def cmd_push_auto(interaction: discord.Interaction, 오토명: str) -> Non
         )
         return
     content = read_text_shared(src)
-    atomic_write_text(IPC_DIR / f"auto_push_{BG_USER}.atd", content)
+    atomic_write_text(IPC_DIR / f"auto_push_{user}.atd", content)
     await run_simple_remote_cmd(
         interaction,
         "PUSH_AUTO",
         "오토 파일 원격 전송",
-        f"오토 **`{name}`**을 `{BG_USER}`에 적용합니다 (`PUSH_AUTO`).",
+        f"오토 **`{name}`**을 `{user}`에 적용합니다 (`PUSH_AUTO`).",
         arg=name,
         show_stats=False,
     )
@@ -1269,11 +1810,12 @@ async def cmd_push_auto(interaction: discord.Interaction, 오토명: str) -> Non
 async def cmd_set_map(interaction: discord.Interaction, 맵: str) -> None:
     if not await check_owner(interaction):
         return
+    user = get_bg_user()
     await run_simple_remote_cmd(
         interaction,
         "SET_MAP",
         "맵 원격 변경",
-        f"`{BG_USER}`의 맵을 **`{맵.strip()}`**(으)로 변경합니다 (`SET_MAP`).",
+        f"`{user}`의 맵을 **`{맵.strip()}`**(으)로 변경합니다 (`SET_MAP`).",
         arg=맵.strip(),
         show_stats=False,
     )
@@ -1283,11 +1825,12 @@ async def cmd_set_map(interaction: discord.Interaction, 맵: str) -> None:
 async def cmd_stop(interaction: discord.Interaction) -> None:
     if not await check_owner(interaction):
         return
+    user = get_bg_user()
     await run_simple_remote_cmd(
         interaction,
         "STOP",
         "AetherTD 매크로 중지",
-        f"`{BG_USER}`에 중지 명령(`STOP`)을 보냈습니다.",
+        f"`{user}`에 중지 명령(`STOP`)을 보냈습니다.",
         show_stats=True,
     )
 
@@ -1296,11 +1839,12 @@ async def cmd_stop(interaction: discord.Interaction) -> None:
 async def cmd_pause(interaction: discord.Interaction) -> None:
     if not await check_owner(interaction):
         return
+    user = get_bg_user()
     await run_simple_remote_cmd(
         interaction,
         "PAUSE",
         "AetherTD 일시정지/재개",
-        f"`{BG_USER}`에 일시정지/재개 명령(`PAUSE`)을 보냈습니다.",
+        f"`{user}`에 일시정지/재개 명령(`PAUSE`)을 보냈습니다.",
         show_stats=True,
     )
 
@@ -1309,11 +1853,12 @@ async def cmd_pause(interaction: discord.Interaction) -> None:
 async def cmd_panic(interaction: discord.Interaction) -> None:
     if not await check_owner(interaction):
         return
+    user = get_bg_user()
     await run_simple_remote_cmd(
         interaction,
         "PANIC",
         "AetherTD 긴급 정지 (F9)",
-        f"`{BG_USER}`에 비상 정지 명령(`PANIC`)을 보냈습니다.",
+        f"`{user}`에 비상 정지 명령(`PANIC`)을 보냈습니다.",
         color=ERROR_COLOR,
         show_stats=True,
     )
@@ -1323,11 +1868,12 @@ async def cmd_panic(interaction: discord.Interaction) -> None:
 async def cmd_dock(interaction: discord.Interaction) -> None:
     if not await check_owner(interaction):
         return
+    user = get_bg_user()
     await run_simple_remote_cmd(
         interaction,
         "AUTO_DOCK",
         "Roblox 자동 도크",
-        f"`{BG_USER}`에 자동 도킹 명령(`AUTO_DOCK`)을 보냈습니다.",
+        f"`{user}`에 자동 도킹 명령(`AUTO_DOCK`)을 보냈습니다.",
         show_stats=False,
     )
 
@@ -1336,27 +1882,36 @@ async def cmd_dock(interaction: discord.Interaction) -> None:
 async def cmd_restart_rbx(interaction: discord.Interaction) -> None:
     if not await check_owner(interaction):
         return
+    user = get_bg_user()
     await run_simple_remote_cmd(
         interaction,
         "RESTART_ROBLOX",
         "Roblox 재실행",
-        f"`{BG_USER}`에 Roblox 재실행 명령(`RESTART_ROBLOX`)을 보냈습니다.",
+        f"`{user}`에 Roblox 재실행 명령(`RESTART_ROBLOX`)을 보냈습니다.",
         color=WARN_COLOR,
         show_stats=False,
     )
 
 
-@bot.tree.command(name="로블록스종료", description="가상 데스크톱의 Roblox 프로세스를 종료합니다.")
+@bot.tree.command(name="로블록스종료", description="가상 데스크톱의 Roblox 프로세스를 종료합니다. (확인 버튼)")
 async def cmd_close_rbx(interaction: discord.Interaction) -> None:
     if not await check_owner(interaction):
         return
-    await run_simple_remote_cmd(
+    user = get_bg_user()
+    view = ConfirmActionView(
+        cmd="CLOSE_ROBLOX",
+        title="Roblox 종료",
+        sent_desc=f"`{user}`에 Roblox 종료 명령(`CLOSE_ROBLOX`)을 보냈습니다.",
+        color=WARN_COLOR,
+        wait_ack=True,
+    )
+    await send_embed(
         interaction,
-        "CLOSE_ROBLOX",
-        "Roblox 종료",
-        f"`{BG_USER}`에 Roblox 종료 명령(`CLOSE_ROBLOX`)을 보냈습니다.",
+        "Roblox 종료 확인",
+        f"정말 `{user}`의 Roblox를 종료할까요?",
         color=WARN_COLOR,
         show_stats=False,
+        view=view,
     )
 
 
@@ -1364,29 +1919,37 @@ async def cmd_close_rbx(interaction: discord.Interaction) -> None:
 async def cmd_restart_app(interaction: discord.Interaction) -> None:
     if not await check_owner(interaction):
         return
+    user = get_bg_user()
     await run_simple_remote_cmd(
         interaction,
         "RESTART_APP",
         "가상 데스크톱 앱 재실행",
-        f"`{BG_USER}`의 `AetherTD_Studio.exe` 재실행 명령(`RESTART_APP`)을 보냈습니다.",
+        f"`{user}`의 `AetherTD_Studio.exe` 재실행 명령(`RESTART_APP`)을 보냈습니다.",
         color=WARN_COLOR,
         wait_ack=False,
         show_stats=False,
     )
 
 
-@bot.tree.command(name="앱종료", description="가상 데스크톱의 AetherTD_Studio.exe를 종료합니다.")
+@bot.tree.command(name="앱종료", description="가상 데스크톱의 AetherTD_Studio.exe를 종료합니다. (확인 버튼)")
 async def cmd_exit_app(interaction: discord.Interaction) -> None:
     if not await check_owner(interaction):
         return
-    await run_simple_remote_cmd(
-        interaction,
-        "EXIT_APP",
-        "가상 데스크톱 앱 종료",
-        f"`{BG_USER}`의 `AetherTD_Studio.exe` 종료 명령(`EXIT_APP`)을 보냈습니다.",
+    user = get_bg_user()
+    view = ConfirmActionView(
+        cmd="EXIT_APP",
+        title="가상 데스크톱 앱 종료",
+        sent_desc=f"`{user}`의 `AetherTD_Studio.exe` 종료 명령(`EXIT_APP`)을 보냈습니다.",
         color=ERROR_COLOR,
         wait_ack=False,
+    )
+    await send_embed(
+        interaction,
+        "앱 종료 확인",
+        f"정말 `{user}`의 `AetherTD_Studio.exe`를 종료할까요?",
+        color=ERROR_COLOR,
         show_stats=False,
+        view=view,
     )
 
 
@@ -1395,7 +1958,8 @@ async def cmd_launch_bg(interaction: discord.Interaction) -> None:
     if not await check_owner(interaction):
         return
     await interaction.response.defer(thinking=True)
-    task_name = f"AetherTD_Launch_{BG_USER}"
+    user = get_bg_user()
+    task_name = f"AetherTD_Launch_{user}"
     creationflags = getattr(subprocess, "CREATE_NO_WINDOW", 0)
     try:
         res = await asyncio.to_thread(
@@ -1411,7 +1975,7 @@ async def cmd_launch_bg(interaction: discord.Interaction) -> None:
             await send_embed(
                 interaction,
                 "가상 데스크톱 앱 실행 요청",
-                f"`{BG_USER}` 실행 작업(`{task_name}`)을 호출했습니다.",
+                f"`{user}` 실행 작업(`{task_name}`)을 호출했습니다.",
                 show_stats=False,
                 followup=True,
             )
@@ -1434,8 +1998,9 @@ async def cmd_launch_bg(interaction: discord.Interaction) -> None:
 async def cmd_log(interaction: discord.Interaction, 줄수: int = 15) -> None:
     if not await check_owner(interaction):
         return
+    user = get_bg_user()
     n = max(1, min(40, 줄수))
-    log_file = IPC_DIR / f"log_{BG_USER}.txt"
+    log_file = IPC_DIR / f"log_{user}.txt"
     raw = read_text_shared(log_file)
     if not raw.strip():
         await send_embed(interaction, "최근 로그", "아직 수신된 로그가 없습니다.", color=WARN_COLOR, show_stats=False, ephemeral=True)
@@ -1446,7 +2011,7 @@ async def cmd_log(interaction: discord.Interaction, 줄수: int = 15) -> None:
         tail = tail[-1800:]
     await send_embed(
         interaction,
-        f"최근 로그 ({BG_USER}, {len(lines[-n:])}줄)",
+        f"최근 로그 ({user}, {len(lines[-n:])}줄)",
         f"```{tail}```",
         show_stats=False,
     )
@@ -1457,8 +2022,9 @@ async def cmd_log(interaction: discord.Interaction, 줄수: int = 15) -> None:
 async def cmd_log_search(interaction: discord.Interaction, 키워드: str) -> None:
     if not await check_owner(interaction):
         return
+    user = get_bg_user()
     kw = 키워드.strip()
-    log_file = IPC_DIR / f"log_{BG_USER}.txt"
+    log_file = IPC_DIR / f"log_{user}.txt"
     raw = read_text_shared(log_file)
     if not raw.strip():
         await send_embed(interaction, "로그 검색", "아직 수신된 로그가 없습니다.", color=WARN_COLOR, show_stats=False, ephemeral=True)
@@ -1479,7 +2045,13 @@ async def cmd_log_search(interaction: discord.Interaction, 키워드: str) -> No
 
 
 def main() -> None:
-    bot.run(CFG["bot_token"])
+    if not acquire_single_instance_lock():
+        print(f"[AetherTD Bot {BOT_VERSION}] 이미 다른 bot.py 인스턴스가 실행 중입니다. (중복 실행 방지됨)")
+        return
+    try:
+        bot.run(CFG["bot_token"])
+    finally:
+        release_single_instance_lock()
 
 
 if __name__ == "__main__":
