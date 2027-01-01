@@ -1,0 +1,8 @@
+{
+  "bot_token": "여기에_디스코드_봇_토큰_입력",
+  "allowed_user_id": 0,
+  "bg_user": "AetherBG",
+  "main_user": "",
+  "ipc_dir": "C:\\ProgramData\\AetherTD_Studio\\background",
+  "guild_id": 0
+}
