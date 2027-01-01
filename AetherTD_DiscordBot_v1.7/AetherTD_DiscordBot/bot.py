@@ -17,33 +17,40 @@ from typing import Optional
 import discord
 from discord import app_commands
 
-BOT_VERSION = "v1.6"
+BOT_VERSION = "v1.7"
 SUPPORT_URL = "https://discord.gg/hzxJ7DKscx"
 DEFAULT_UPDATE_URL = "https://raw.githubusercontent.com/sn2owfire/ATD_Macro_Bot/refs/heads/main/AetherTD_DiscordBot/AetherTD_DiscordBot/bot.py"
 SINGLE_INSTANCE_PORT = 47621
 
-# 버전별 업데이트 로그 (업데이트 완료 후 첫 부팅 시 자동 전송)
+# 버전별 업데이트 로그 (업데이트 완료 후 첫 부팅 시 자동 전송 & /업데이트로그 조회)
 CHANGELOG: dict[str, list[str]] = {
+    "v1.7": [
+        "다운그레이드·동일 버전 덮어쓰기 차단: 실행 중 버전·디스크 파일 버전보다 원격 버전이 같거나 낮으면 교체 거절",
+        "`/업데이트로그` 명령어 추가: 현재 버전 및 이전 버전 변경 내역 조회",
+        "최적화: `app_icon.png` 메모리 캐시(변경 시에만 재읽기)로 디스크 I/O·해시 연산 제거",
+        "최적화: `/자동업데이트`·`/정기보고` 주기 변경이 대기 끝까지 안 기다리고 즉시 반영되도록 개선",
+        "정리: `Theme.Lime` 주석 표기를 `Theme.Accent`로 정리",
+    ],
     "v1.6": [
         "중복 실행 자동 방지: 로컬 포트 락으로 `bot.py` 2중 실행 원천 차단",
         "가상 데스크톱 제어 추가: `/가상데스크톱켜기`, `/가상데스크톱닫기`, `/가상세션확인`",
         "자동 알림 푸시 추가: `/알림설정` (승패 변화, 오프라인 최초 1회, 온라인 복구, 버전/데이터 불일치)",
         "정기 리포트 추가: `/정기보고` (지정 분마다 상태 + 스샷 자동 전송)",
-        "다중 계정 전환 추가: `/계정전환` (재시작 없이 제어 대상 변경, `get_bg_user()` 일괄 적용)",
+        "다중 계정 전환 추가: `/계정전환` (재시작 없이 제어 대상 변경)",
         "시스템 상태 추가: `/시스템상태` (앱/Roblox PID·RAM, 디스크 여유 공간)",
         "위험 명령 확인 버튼 추가: `/앱종료`, `/로블록스종료` 실행 전 `확인 / 취소`",
-        "자동 업데이트 캐시 우회: GitHub API 우선 조회로 Raw CDN 캐시 지연 해소 + 마지막 확인 결과 기록",
+        "자동 업데이트 캐시 우회: GitHub API 우선 조회",
     ],
     "v1.5": [
-        "UI 정리: 필요할 때만 `실행 시간`·`전적 (승 / 패 / 판수)` 표시 (불필요한 반복 제거)",
+        "UI 정리: 필요할 때만 `실행 시간`·`전적 (승 / 패 / 판수)` 표시",
         "자동 업데이트 및 업데이트 로그 자동 전송 추가 (`/자동업데이트`, `/알림채널지정`)",
         "명령어 추가: `/도움말`, `/롤백`, `/설정확인`, `/계정목록`, `/로그검색`, `/전적`",
-        "썸네일 캐시 개선: `app_icon.png` 해시 기반 파일명 사용으로 사진 변경 즉시 반영",
+        "썸네일 캐시 개선: `app_icon.png` 해시 기반 파일명 사용",
     ],
 }
 
 # AetherTD Studio v8.7 Theme 색상과 동일하게 통일
-ACCENT_COLOR = 0x9D7CEF  # Theme.Accent / Theme.Lime
+ACCENT_COLOR = 0x9D7CEF  # Theme.Accent
 ERROR_COLOR = 0xF47067   # Theme.Red
 WARN_COLOR = 0xE3B341    # Theme.Gold
 
@@ -55,6 +62,7 @@ DOTNET_EPOCH_TICKS = 621355968000000000
 
 CMD_LOCK = asyncio.Lock()
 _LOCK_SOCKET: Optional[socket.socket] = None
+_ICON_CACHE: dict[str, object] = {"path": "", "mtime": 0.0, "bytes": b"", "fname": ""}
 
 
 def acquire_single_instance_lock(retries: int = 8, delay: float = 0.5) -> bool:
@@ -93,6 +101,11 @@ def dotnet_utc_ticks() -> int:
 def ticks_to_age_sec(ticks: int) -> float:
     unix_sec = (ticks - DOTNET_EPOCH_TICKS) / 10_000_000.0
     return max(0.0, time.time() - unix_sec)
+
+
+def parse_version_tuple(ver: str) -> tuple[int, ...]:
+    nums = [int(n) for n in re.findall(r"\d+", str(ver or ""))]
+    return tuple(nums) if nums else (0,)
 
 
 def load_config() -> dict:
@@ -193,7 +206,7 @@ def save_state(state: dict) -> None:
 
 def extract_version(code: str) -> str:
     m = re.search(r'BOT_VERSION\s*=\s*["\']([^"\']+)["\']', code)
-    return m.group(1).strip() if m else "알 수 없음"
+    return m.group(1).strip() if m else ""
 
 
 def extract_changelog_for(code: str, version: str) -> list[str]:
@@ -246,15 +259,27 @@ def find_rdp_path() -> Optional[Path]:
 
 
 def make_icon_attachment(status_info: Optional[dict] = None) -> tuple[Optional[discord.File], Optional[str]]:
-    """파일 내용 해시를 파일명에 넣어 Discord 썸네일 캐시 때문에 사진이 안 바뀌는 문제 방지."""
+    """파일 mtime 기반 메모리 캐시 + 내용 해시 파일명으로 I/O 최소화 및 캐시 갱신 보장."""
     icon_p = find_icon_path(status_info)
     if icon_p is None:
         return None, None
     try:
-        data = icon_p.read_bytes()
-        h = hashlib.md5(data).hexdigest()[:8]
-        fname = f"app_icon_{h}.png"
-        return discord.File(io.BytesIO(data), filename=fname), fname
+        path_str = str(icon_p)
+        mtime = icon_p.stat().st_mtime
+        if (
+            _ICON_CACHE["path"] != path_str
+            or _ICON_CACHE["mtime"] != mtime
+            or not _ICON_CACHE["bytes"]
+        ):
+            data = icon_p.read_bytes()
+            h = hashlib.md5(data).hexdigest()[:8]
+            _ICON_CACHE["path"] = path_str
+            _ICON_CACHE["mtime"] = mtime
+            _ICON_CACHE["bytes"] = data
+            _ICON_CACHE["fname"] = f"app_icon_{h}.png"
+        cached_bytes = _ICON_CACHE["bytes"]
+        cached_fname = str(_ICON_CACHE["fname"])
+        return discord.File(io.BytesIO(cached_bytes), filename=cached_fname), cached_fname  # type: ignore[arg-type]
     except Exception:
         return None, None
 
@@ -454,7 +479,6 @@ def probe_three_state(user: str) -> tuple[str, str, str]:
 
 
 def collect_system_processes() -> list[tuple[str, str, str, str]]:
-    """AetherTD_Studio.exe / RobloxPlayerBeta.exe / mstsc.exe PID·메모리·계정 목록."""
     found: list[tuple[str, str, str, str]] = []
     creationflags = getattr(subprocess, "CREATE_NO_WINDOW", 0)
     try:
@@ -473,10 +497,7 @@ def collect_system_processes() -> list[tuple[str, str, str, str]]:
             img = row[0].strip()
             low = img.lower()
             if any(k in low for k in ("aethertd_studio.exe", "robloxplayerbeta", "mstsc.exe")):
-                pid = row[1].strip()
-                mem = row[4].strip()
-                user = row[6].strip()
-                found.append((img, pid, mem, user))
+                found.append((img, row[1].strip(), row[4].strip(), row[6].strip()))
     except Exception:
         pass
     return found
@@ -507,7 +528,6 @@ def get_available_maps(status_info: Optional[dict] = None) -> list[str]:
 
 
 def _github_raw_to_api_url(url: str) -> Optional[str]:
-    """raw.githubusercontent.com/<owner>/<repo>/refs/heads/<branch>/<path> → GitHub API URL (CDN 캐시 우회)."""
     m = re.match(
         r"https?://raw\.githubusercontent\.com/([^/]+)/([^/]+)/(?:refs/heads/)?([^/]+)/(.+?)(?:\?.*)?$",
         url.strip(),
@@ -530,7 +550,7 @@ def fetch_remote_bot_code(url: str) -> str:
                     "Cache-Control": "no-cache",
                 },
             )
-            with urllib.request.urlopen(req, timeout=15) as resp:
+            with urllib.request.urlopen(req, timeout=12) as resp:
                 return resp.read().decode("utf-8-sig")
         except Exception:
             pass
@@ -542,7 +562,7 @@ def fetch_remote_bot_code(url: str) -> str:
             "Pragma": "no-cache",
         },
     )
-    with urllib.request.urlopen(req, timeout=15) as resp:
+    with urllib.request.urlopen(req, timeout=12) as resp:
         return resp.read().decode("utf-8-sig")
 
 
@@ -600,7 +620,7 @@ async def apply_remote_update_if_available(
     reason: str = "수동 업데이트",
     channel_id: int = 0,
 ) -> tuple[str, str]:
-    """반환: (status, message). status in ('updated', 'latest', 'error')."""
+    """원격 버전이 실행 중 버전과 디스크 파일 버전보다 엄격히 높을 때만 교체 (다운그레이드/동일 버전 거절)."""
     STATE["last_update_check"] = int(time.time())
     try:
         new_code = await asyncio.to_thread(fetch_remote_bot_code, UPDATE_URL)
@@ -624,7 +644,30 @@ async def apply_remote_update_if_available(
         save_state(STATE)
         return "error", msg
 
+    remote_ver = extract_version(new_code)
+    if not remote_ver:
+        msg = "원격 파일에서 `BOT_VERSION`을 찾지 못해 업데이트를 거절했습니다."
+        STATE["last_update_result"] = "거절 (버전 정보 없음)"
+        save_state(STATE)
+        return "error", msg
+
     cur_code = read_text_shared(BOT_FILE)
+    disk_ver = extract_version(cur_code) or BOT_VERSION
+
+    remote_t = parse_version_tuple(remote_ver)
+    running_t = parse_version_tuple(BOT_VERSION)
+    disk_t = parse_version_tuple(disk_ver)
+
+    # 동일 버전 또는 다운그레이드 원천 차단
+    if remote_t <= running_t or remote_t <= disk_t:
+        msg = (
+            f"이미 최신 버전입니다. 파일 변경을 거절했습니다.\n"
+            f"**실행 중:** `{BOT_VERSION}`  •  **디스크 파일:** `{disk_ver}`  •  **원격(GitHub):** `{remote_ver}`"
+        )
+        STATE["last_update_result"] = f"최신 유지 (원격 {remote_ver} ≤ 현재 {disk_ver})"
+        save_state(STATE)
+        return "latest", msg
+
     cur_hash = hashlib.sha256(cur_code.replace("\r\n", "\n").encode("utf-8")).hexdigest()
     new_hash = hashlib.sha256(new_code.replace("\r\n", "\n").encode("utf-8")).hexdigest()
     if cur_hash == new_hash:
@@ -633,8 +676,7 @@ async def apply_remote_update_if_available(
         save_state(STATE)
         return "latest", msg
 
-    new_ver = extract_version(new_code)
-    new_notes = extract_changelog_for(new_code, new_ver)
+    new_notes = extract_changelog_for(new_code, remote_ver)
     try:
         bak = BOT_FILE.with_suffix(".py.bak")
         atomic_write_text(bak, cur_code)
@@ -646,10 +688,10 @@ async def apply_remote_update_if_available(
         return "error", msg
 
     target_ch = channel_id or get_notify_channel_id()
-    STATE["last_update_result"] = f"{BOT_VERSION} → {new_ver} 교체 완료"
+    STATE["last_update_result"] = f"{BOT_VERSION} → {remote_ver} 교체 완료"
     STATE["pending_update"] = {
         "prev_version": BOT_VERSION,
-        "new_version": new_ver,
+        "new_version": remote_ver,
         "reason": reason,
         "channel_id": target_ch,
         "notes": new_notes,
@@ -658,7 +700,7 @@ async def apply_remote_update_if_available(
     if target_ch > 0:
         STATE["notify_channel_id"] = target_ch
     save_state(STATE)
-    return "updated", f"`{BOT_VERSION}` → `{new_ver}` 교체 완료 (`config.json` 유지)."
+    return "updated", f"`{BOT_VERSION}` → `{remote_ver}` 교체 완료 (`config.json` 유지)."
 
 
 class AetherBot(discord.Client):
@@ -779,23 +821,27 @@ async def post_pending_update_log() -> None:
 async def auto_update_loop() -> None:
     await bot.wait_until_ready()
     await asyncio.sleep(20)
+    last_run = 0.0
     while not bot.is_closed():
         if is_auto_update_enabled():
-            status, msg = await apply_remote_update_if_available(
-                reason=f"자동 업데이트 ({get_auto_update_interval_min()}분 주기)",
-                channel_id=get_notify_channel_id(),
-            )
-            if status == "updated":
-                print(f"[AetherTD Bot {BOT_VERSION}] 자동 업데이트 감지 → 재시작 ({msg})")
-                await asyncio.sleep(1.0)
-                restart_self_detached()
-            elif status == "error":
-                print(f"[AetherTD Bot {BOT_VERSION}] 자동 업데이트 확인 실패: {msg}")
-        await asyncio.sleep(get_auto_update_interval_min() * 60)
+            interval_sec = get_auto_update_interval_min() * 60
+            now = time.monotonic()
+            if now - last_run >= interval_sec:
+                last_run = now
+                status, msg = await apply_remote_update_if_available(
+                    reason=f"자동 업데이트 ({get_auto_update_interval_min()}분 주기)",
+                    channel_id=get_notify_channel_id(),
+                )
+                if status == "updated":
+                    print(f"[AetherTD Bot {BOT_VERSION}] 자동 업데이트 감지 → 재시작 ({msg})")
+                    await asyncio.sleep(1.0)
+                    restart_self_detached()
+                elif status == "error":
+                    print(f"[AetherTD Bot {BOT_VERSION}] 자동 업데이트 확인 실패: {msg}")
+        await asyncio.sleep(15)
 
 
 async def monitor_alerts_loop() -> None:
-    """5초마다 status_<bg_user>.txt 감시 — 승패/오프라인(최초 1회)/복구/버전 불일치 알림."""
     await bot.wait_until_ready()
     last_user = ""
     last_wins: Optional[int] = None
@@ -895,13 +941,16 @@ async def monitor_alerts_loop() -> None:
 
 
 async def periodic_report_loop() -> None:
-    """지정 분마다 상태 + 스샷(있으면) 정기 리포트 전송."""
     await bot.wait_until_ready()
+    last_sent = time.monotonic()
     while not bot.is_closed():
-        interval_sec = get_report_interval_min() * 60
-        await asyncio.sleep(interval_sec)
+        await asyncio.sleep(30)
         if not is_report_enabled():
             continue
+        interval_sec = get_report_interval_min() * 60
+        if time.monotonic() - last_sent < interval_sec:
+            continue
+        last_sent = time.monotonic()
         ch_id = get_notify_channel_id()
         if ch_id <= 0:
             continue
@@ -1119,8 +1168,12 @@ class ConfirmActionView(discord.ui.View):
     async def btn_cancel(self, interaction: discord.Interaction, button: discord.ui.Button) -> None:
         if not await check_owner(interaction):
             return
-        embed, icon_file = make_aether_embed("명령 취소됨", f"`{self.cmd}` 실행이 취소되었습니다.", color=WARN_COLOR, show_stats=False)
-        await interaction.response.edit_message(embed=embed, view=None, attachments=[icon_file] if icon_file else [])
+        embed, icon_file = make_aether_embed(
+            "명령 취소됨", f"`{self.cmd}` 실행이 취소되었습니다.", color=WARN_COLOR, show_stats=False
+        )
+        await interaction.response.edit_message(
+            embed=embed, view=None, attachments=[icon_file] if icon_file else []
+        )
 
 
 class StatusControlView(discord.ui.View):
@@ -1221,6 +1274,15 @@ async def account_name_autocomplete(
     return [app_commands.Choice(name=n[:100], value=n[:100]) for n in names[:25]]
 
 
+async def version_autocomplete(
+    interaction: discord.Interaction,
+    current: str,
+) -> list[app_commands.Choice[str]]:
+    cur = current.lower()
+    vers = [v for v in CHANGELOG.keys() if cur in v.lower()]
+    return [app_commands.Choice(name=v, value=v) for v in vers[:25]]
+
+
 @bot.event
 async def on_ready() -> None:
     print(f"[AetherTD Bot {BOT_VERSION}] 로그인 완료: {bot.user} | 대상 계정: {get_bg_user()}")
@@ -1252,10 +1314,34 @@ async def cmd_help(interaction: discord.Interaction) -> None:
             "**알림 · 봇 관리**\n"
             "`/알림채널지정` 로그/알림 채널 지정  •  `/알림설정 [켜기]` 승패·오프라인 자동 알림\n"
             "`/정기보고 [켜기] [분]` 정기 상태+스샷 보고\n"
-            "`/버전` · `/설정확인` · `/업데이트` · `/자동업데이트` · `/롤백` · `/봇재시작`",
+            "`/버전` · `/업데이트로그 [버전]` · `/설정확인`\n"
+            "`/업데이트` · `/자동업데이트` · `/롤백` · `/봇재시작`",
         ]
     )
     await send_embed(interaction, f"AetherTD 봇 도움말 ({BOT_VERSION})", body, show_stats=False, ephemeral=True)
+
+
+@bot.tree.command(name="업데이트로그", description="현재 버전 또는 지정한 버전의 변경 내역을 확인합니다.")
+@app_commands.describe(버전="조회할 버전 (비우면 현재 버전)")
+@app_commands.autocomplete(버전=version_autocomplete)
+async def cmd_changelog(interaction: discord.Interaction, 버전: Optional[str] = None) -> None:
+    if not await check_owner(interaction):
+        return
+    ver = (버전 or BOT_VERSION).strip()
+    notes = CHANGELOG.get(ver)
+    if not notes:
+        avail = ", ".join(f"`{v}`" for v in CHANGELOG.keys())
+        await send_embed(
+            interaction,
+            "업데이트 로그 없음",
+            f"`{ver}` 기록이 없습니다.\n조회 가능한 버전: {avail}",
+            color=WARN_COLOR,
+            show_stats=False,
+            ephemeral=True,
+        )
+        return
+    body = "\n".join(f"• {n}" for n in notes)
+    await send_embed(interaction, f"업데이트 로그 ({ver})", body, show_stats=False)
 
 
 @bot.tree.command(name="버전", description="현재 봇 버전과 연동된 ATDS 버전, 마지막 업데이트 확인 결과를 봅니다.")
@@ -1441,7 +1527,7 @@ async def cmd_rollback(interaction: discord.Interaction) -> None:
             interaction, "롤백 취소", f"백업 파일에 문법 오류가 있습니다: `{e}`", color=ERROR_COLOR, show_stats=False, ephemeral=True
         )
         return
-    prev_ver = extract_version(bak_code)
+    prev_ver = extract_version(bak_code) or "알 수 없음"
     atomic_write_text(BOT_FILE, bak_code)
     STATE["pending_update"] = {
         "prev_version": BOT_VERSION,
